@@ -1,4 +1,4 @@
-//! File-backed, pull-based source readers. A decoder retains its current
+//! Pull-based source readers for clips and in-memory codec checks. A decoder retains its current
 //! picture and a single look-ahead sample. Each audio stream has its own cursor.
 use super::super::{store::Catalog, stream::MediaGate};
 use super::project::{Source, MS};
@@ -45,10 +45,16 @@ impl Input {
             .gate
             .without_tracks(&self.token, skip)
             .context("Video was closed")?;
+        Self::stream_reader(&stream, video)
+    }
+    fn stream_reader(
+        stream: &windows::Win32::System::Com::IStream,
+        video: bool,
+    ) -> Result<IMFSourceReader> {
         // SAFETY: MF owns a reference to the checked, read-only stream. The
         // caller keeps the owning MTA and media runtime alive during decoding.
         unsafe {
-            let input = MFCreateMFByteStreamOnStream(&stream)?;
+            let input = MFCreateMFByteStreamOnStream(stream)?;
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 3)?;
             let attrs = attrs.context("Source attributes")?;
@@ -235,8 +241,21 @@ pub(super) fn scaled_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
 }
 impl Pictures {
     pub fn open(input: &Input, start: u64, max_side: u32) -> Result<Self> {
+        Self::from_reader(input.reader(None)?, start, max_side)
+    }
+    pub(crate) fn probe(bytes: &[u8], max_side: u32) -> Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= u32::MAX as usize,
+            "Invalid codec probe"
+        );
+        // SAFETY: the calling media thread has initialized COM. SHCreateMemStream
+        // copies this bounded buffer and the MF reader retains the stream.
+        let stream = unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes)) }
+            .context("Create in-memory codec probe")?;
+        Self::from_reader(Input::stream_reader(&stream, true)?, 0, max_side)
+    }
+    fn from_reader(reader: IMFSourceReader, start: u64, max_side: u32) -> Result<Self> {
         let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let reader = input.reader(None)?;
         // SAFETY: the reader and output media type live until setup completes.
         let (target, size) = unsafe {
             let (w, h) = geometry(&reader.GetNativeMediaType(video, 0)?)?;

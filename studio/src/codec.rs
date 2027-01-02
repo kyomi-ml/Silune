@@ -2,7 +2,7 @@
 //! probe movie. We accept the 4:2:0 formats negotiated in encode.
 use crate::{
     avc,
-    video::{Acceleration, Packet},
+    video::{Acceleration, Packet, Video},
 };
 use anyhow::{ensure, Context, Result};
 
@@ -135,24 +135,68 @@ fn hevc_header(stream: &[u8], hdr: bool) -> Result<Vec<u8>> {
 
 // Bounded, low-overhead AV1 bitstream. Require the size field so the
 // decoder configuration can be separated from each temporal unit.
+fn obu(src: &[u8]) -> Result<(u8, usize, usize)> {
+    let head = *src.first().context("Missing AV1 OBU")?;
+    ensure!(head & 0x83 == 2, "Unsupported AV1 OBU framing");
+    let mut i = 1 + usize::from(head & 4 != 0);
+    let mut n = 0usize;
+    for shift in (0..35).step_by(7) {
+        let v = *src.get(i).context("Missing AV1 size")?;
+        i += 1;
+        n |= usize::from(v & 127) << shift;
+        if v & 128 == 0 {
+            break;
+        }
+        ensure!(shift < 28, "AV1 OBU exceeds size limit");
+    }
+    let end = i.checked_add(n).context("AV1 OBU size overflow")?;
+    ensure!(end <= src.len(), "Truncated AV1 OBU");
+    Ok(((head >> 3) & 15, i, end))
+}
 fn obus(mut src: &[u8], mut visit: impl FnMut(u8, &[u8], &[u8]) -> Result<()>) -> Result<()> {
     while !src.is_empty() {
-        let head = src[0];
-        ensure!(head & 0x83 == 2, "Unsupported AV1 OBU framing");
-        let mut i = 1 + usize::from(head & 4 != 0);
-        let mut n = 0usize;
-        for shift in (0..35).step_by(7) {
-            let v = *src.get(i).context("Missing AV1 size")?;
-            i += 1;
-            n |= usize::from(v & 127) << shift;
-            if v & 128 == 0 {
-                break;
-            }
-            ensure!(shift < 28, "AV1 OBU exceeds size limit");
+        let (kind, start, end) = obu(src)?;
+        visit(kind, &src[..end], &src[start..end])?;
+        src = &src[end..];
+    }
+    Ok(())
+}
+
+/// Only used for our fixed-size AV1 encoder output. Some encoders advertise
+/// a larger dynamic resolution (e.g. 1920x1088 for 720p). Media Foundation
+/// then fails to read the first frame from the fixed-size MP4. Keep av1C
+/// and all repeated sequence headers consistent without changing frame OBUs.
+pub(crate) fn fixed_av1_size(mut src: &mut [u8], v: Video) -> Result<()> {
+    while !src.is_empty() {
+        let (kind, start, end) = obu(src)?;
+        let (unit, remaining) = src.split_at_mut(end);
+        src = remaining;
+        let body = &mut unit[start..];
+        // AV1 §5.5.1. Main profile, no timing or display-delay fields and
+        // one operating point with idc=0. Leave other layouts untouched.
+        if kind != 1 || !body.starts_with(&[0, 0, 0]) {
+            continue;
         }
-        let unit = src.get(..i + n).context("Truncated AV1 OBU")?;
-        visit((head >> 3) & 15, unit, &unit[i..])?;
-        src = &src[i + n..];
+        // The level starts at bit 24. A tier bit follows levels above 7.
+        // Keep both width field lengths, since frame headers use them too.
+        let mut bits = u64::from_be_bytes(
+            body.get(1..9)
+                .context("Missing AV1 dimensions")?
+                .try_into()?,
+        );
+        let shift = 64 - 16 - 5 - u32::from(body[3] >> 3 > 7) - 8;
+        let wb = ((bits >> (shift + 4)) & 15) as u32 + 1;
+        let hb = ((bits >> shift) & 15) as u32 + 1;
+        for (size, width, offset) in [(v.width, wb, shift - wb), (v.height, hb, shift - wb - hb)] {
+            let mask = (1_u64 << width) - 1;
+            let maximum = 1 + ((bits >> offset) & mask);
+            ensure!(
+                (1..=maximum).contains(&u64::from(size)),
+                "Invalid AV1 frame size"
+            );
+            bits = (bits & !(mask << offset)) | (u64::from(size - 1) << offset);
+        }
+        body[1..9].copy_from_slice(&bits.to_be_bytes());
     }
     Ok(())
 }
@@ -188,22 +232,20 @@ pub(crate) fn verify(
     mut enc: crate::encode::Encoder,
 ) -> Result<()> {
     use crate::{
-        library::scene_video::{Input, Pictures},
-        mux::{Movie, Mux},
+        library::scene_video::Pictures,
+        mux::{Mux, Probe},
         pattern,
         video::ticks,
     };
-    let temp = tempfile::Builder::new().prefix("silune-codec-").tempdir()?;
-    let path = temp.path().join("probe.mp4");
     let header = enc.header().ok();
-    let mut mux = Mux::new(Movie::create(&path)?, v, vec![], header.as_deref())?;
+    let mut mux = Mux::new(Probe::default(), v, vec![], header.as_deref())?;
     let mut hdr = v
         .encoder
         .hdr()
         .then(|| crate::capture::hdr::Probe::new(device, v))
         .transpose()?;
     let mut frame = vec![0; if hdr.is_some() { 0 } else { v.surface_size() }];
-    for i in 0..12 {
+    for i in 0..Probe::FRAMES {
         let sample = if let Some(h) = &mut hdr {
             h.sample(device, pool, [0., 1., 2.5, 12.5][(i / 3) as usize])?
         } else {
@@ -218,21 +260,17 @@ pub(crate) fn verify(
     for p in enc.finish()? {
         mux.video(p)?;
     }
-    ensure!(
-        mux.finish()?.frames() == 12,
-        "Incomplete hardware test movie"
-    );
+    let movie = mux.finish()?.into_bytes();
     #[cfg(test)]
     if v.encoder.hdr() {
         if let Some(dir) = std::env::var_os("SILUNE_CODEC_FIXTURE") {
-            std::fs::copy(&path, std::path::Path::new(&dir).join("hdr-signal.mp4"))?;
+            std::fs::write(std::path::Path::new(&dir).join("hdr-signal.mp4"), &movie)?;
         }
     }
-    let input = Input::file(std::fs::File::open(&path)?)?;
-    let mut decoder = Pictures::open(&input, 0, 320)
-        .context("Windows cannot decode this codec. Select H.264.")?;
+    let mut decoder =
+        Pictures::probe(&movie, 320).context("Windows cannot decode this codec. Select H.264.")?;
     let a = decoder.at(0)?.bgra.clone();
-    let b = decoder.at(ticks(11, v.fps) as u64)?;
+    let b = decoder.at(ticks(Probe::FRAMES - 1, v.fps) as u64)?;
     ensure!(a != b.bgra, "Test frames failed to decode");
     Ok(())
 }
@@ -240,6 +278,35 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_av1_size_preserves_frame_data_and_field_lengths() -> Result<()> {
+        let v = Video {
+            width: 1280,
+            height: 720,
+            encoder: Acceleration::Av1,
+            ..Video::default()
+        };
+        // A 1280x720 stream from an encoder accepting up to 1920x1088.
+        let source = b"\x0a\x0c\0\0\0\x42\xab\xbf\xc3\xfe\0\x10\xcc\x02";
+        let target = b"\x0a\x0c\0\0\0\x42\xaa\x7f\xac\xfe\0\x10\xcc\x02";
+        let frame = b"\x32\x04\x10\0\x08\x09";
+        let mut data = [source.as_slice(), frame, source].concat();
+        fixed_av1_size(&mut data, v)?;
+        assert_eq!(data, [target.as_slice(), frame, target].concat());
+        fixed_av1_size(&mut data, v)?;
+        assert_eq!(av1_header(&data)?, av1_header(target)?);
+        assert!(fixed_av1_size(&mut data, Video { width: 1920, ..v }).is_err());
+        for n in 1..source.len() {
+            assert!(fixed_av1_size(&mut source[..n].to_vec(), v).is_err());
+        }
+        let mut other = source.to_vec();
+        other[4] = 1; // Different operating point.
+        let original = other.clone();
+        fixed_av1_size(&mut other, v)?;
+        assert_eq!(other, original);
+        Ok(())
+    }
+
     #[test]
     fn bounded_main_profile_configuration() {
         let header = [10, 4, 0, 0, 0, 0x28];

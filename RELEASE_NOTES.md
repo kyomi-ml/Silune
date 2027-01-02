@@ -14,6 +14,8 @@ Silune хранит сжатое видео и звук в памяти и за�
 
 Старые настройки SSD автоматически переходят на ОЗУ. Сохраняются длительность, правила приложений и горячие клавиши. Чтобы ускорить сохранение, Silune сразу запрашивает ключевой кадр у кодировщика. Если запись файла занимает больше 0,75 секунды, при включённых уведомлениях над игрой появится тихая плашка **Сохранение…**. Звук прозвучит только после успеха, если он включён. При высокой нагрузке возможны пропуски кадров.
 
+Проверка кодировщика при запуске тоже проходит в памяти. Исправлен сбой запуска AV1 в 720p на NVIDIA, когда Windows отклоняла первый кадр.
+
 ### Обновление
 
 Остановите запись, дождитесь сохранения видео и выйдите из Silune через трей. Сохраните копию `%LOCALAPPDATA%\Pupue` и установите MSI поверх текущей версии. Windows Installer показывает номер **8.2.5**.
@@ -33,5 +35,7 @@ Instant replay now keeps compressed video and sound in RAM. Choose a window or d
 At **02:00** new frames keep replacing older ones. Use the shortcut shown in the main window or click **Save replay**. Silune requests an early keyframe, writes a separate clip and its metadata to disk and keeps the buffer running. For longer saves, a silent progress message can appear over the game. Wait for **Replay saved**. Low memory can shorten the available history. Stopping the buffer discards unsaved footage.
 
 Your replay duration, game rules and shortcuts carry over. Old SSD settings automatically use RAM. Full-session recording still writes to disk. Recordings were tested with synthetic video on NVIDIA and AMD. Heavy loads can cause dropped frames. Sustained gameplay at 144 FPS, physical HDR displays and Intel GPUs remain untested in this version.
+
+The encoder check also runs in memory. Fixed an issue where Windows rejected the first frame when starting 720p AV1 on NVIDIA.
 
 Stop recording, exit Silune and back up your profile before installing. Windows Installer reports **8.2.5**. This MSI has no Authenticode publisher signature. The package excludes the board image and programmer. Setup leaves the experimental camera registration unchanged. Windows Server previously denied camera startup with `0x80070005`.

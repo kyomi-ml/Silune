@@ -6,6 +6,7 @@
 - Start the buffer once. Save successive highlights with the shortcut, the main window or the tray. The main window shows the configured shortcut, available history and save progress. When a save takes longer than 750 ms, the existing notification can show progress over the game. The sound plays only on success.
 - Silune requests an earlier keyframe when saving, shares encoded samples with the writer and releases older footage under memory pressure. The replay counter tracks the available duration.
 - With replay alone, the output folder and free space are checked when saving a clip. A failed save leaves the buffer running.
+- Encoder checks now run entirely in memory. Fixed an AV1 startup failure at 720p on NVIDIA when the encoder announced a larger frame size than the recording.
 
 ## 1.0.4
 

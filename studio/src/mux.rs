@@ -47,12 +47,17 @@ impl<S: Sink> Mux<S> {
             .collect();
         let current = Fragment::empty(names.len());
         let next_audio = vec![0; names.len()];
+        let config = config.validate()?;
+        let mut header = header.and_then(|h| codec::Config::from_packet(config.encoder, h).ok());
+        if let Some(codec::Config::Av1(record)) = &mut header {
+            codec::fixed_av1_size(&mut record[4..], config)?;
+        }
         Ok(Self {
             live: None,
             sink,
-            config: config.validate()?,
+            config,
             names,
-            header: header.and_then(|h| codec::Config::from_packet(config.encoder, h).ok()),
+            header,
             current,
             pending: VecDeque::new(),
             streams,
@@ -125,6 +130,9 @@ impl<S: Sink> Mux<S> {
     }
 
     pub fn video(&mut self, mut p: Packet) -> Result<()> {
+        if self.config.encoder == crate::video::Acceleration::Av1 {
+            codec::fixed_av1_size(&mut p.data, self.config)?;
+        }
         let (key, sample) = codec::sample(self.config.encoder, &p)?;
         let mut composition = None;
         if let Some((i, origin)) = &mut self.export_clock {
@@ -247,6 +255,62 @@ impl<S: Sink> Mux<S> {
 
 pub fn audio_position(ticks: u64) -> u64 {
     ((u128::from(ticks) * u128::from(RATE) + (SECOND as u128 / 2)) / SECOND as u128) as u64
+}
+
+/// A bounded, video-only movie for checking an encoder before opening a
+/// capture source. The probe starts at zero and never owns a filesystem path.
+#[derive(Default)]
+pub(crate) struct Probe {
+    data: std::io::Cursor<Vec<u8>>,
+    timing: crate::mp4::Timing,
+    sequence: u32,
+    frames: u64,
+}
+
+impl Probe {
+    pub(crate) const FRAMES: u64 = 12;
+
+    fn begin(&mut self, (header, timing): (Vec<u8>, crate::mp4::Timing)) -> Result<()> {
+        ensure!(self.data.position() == 0, "Duplicate probe header");
+        self.data.write_all(&header)?;
+        self.timing = timing;
+        Ok(())
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.data.into_inner()
+    }
+}
+
+impl Sink for Probe {
+    fn init(&mut self, format: &Format) -> Result<()> {
+        self.begin(format.header()?)
+    }
+    fn init_reordered(&mut self, format: &Format) -> Result<()> {
+        self.begin(format.export_header()?)
+    }
+    fn fragment(&mut self, part: Fragment) -> Result<()> {
+        let count = part.video.sizes.len() as u64;
+        ensure!(
+            part.audio.is_empty() && count > 0 && count <= Self::FRAMES - self.frames,
+            "Invalid codec probe fragment"
+        );
+        let offset = self.data.position();
+        ensure!(
+            offset.saturating_add(part.bytes() as u64) <= 64 * 1024 * 1024,
+            "Codec probe too large"
+        );
+        self.sequence += 1;
+        part.write(&mut self.data, self.sequence, 0, 0)?;
+        self.timing
+            .keyframe(self.sequence, offset, part.video.base, part.video.end());
+        self.frames += count;
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<()> {
+        ensure!(self.frames == Self::FRAMES, "Incomplete codec probe");
+        self.timing.finish(&mut self.data)
+    }
 }
 
 /// Keep an interrupted recording visible as a recoverable partial. Final
@@ -389,6 +453,66 @@ pub(crate) fn publish(source: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idr(v: Video, index: u64) -> Packet {
+        // Only the packet type and clock are consumed by the muxer.
+        Packet {
+            time: ticks(index, v.fps),
+            duration: ticks(index + 1, v.fps) - ticks(index, v.fps),
+            clean: true,
+            data: b"\0\0\x01\x67\x4d\0\x1f\0\0\x01\x68\x34\0\0\x01\x65\x42".to_vec(),
+        }
+    }
+
+    #[test]
+    fn memory_probe_matches_published_mp4_and_checks_frame_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reference.mp4");
+        let v = Video::default();
+        let mut file = Mux::new(Movie::create(&path)?, v, vec![], None)?;
+        let mut memory = Mux::new(Probe::default(), v, vec![], None)?;
+        for i in 0..Probe::FRAMES {
+            file.video(idr(v, i))?;
+            memory.video(idr(v, i))?;
+        }
+        file.finish()?;
+        assert_eq!(memory.finish()?.into_bytes(), std::fs::read(path)?);
+        for count in [Probe::FRAMES - 1, Probe::FRAMES + 1] {
+            let mut probe = Mux::new(Probe::default(), v, vec![], None)?;
+            for i in 0..count {
+                probe.video(idr(v, i))?;
+            }
+            assert!(probe.finish().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn av1_configuration_and_every_in_band_key_match_the_capture_size() -> Result<()> {
+        let v = Video {
+            width: 1280,
+            height: 720,
+            encoder: crate::video::Acceleration::Av1,
+            ..Video::default()
+        };
+        let header = b"\x0a\x0c\0\0\0\x42\xab\xbf\xc3\xfe\0\x10\xcc\x02";
+        let fixed = b"\x0a\x0c\0\0\0\x42\xaa\x7f\xac\xfe\0\x10\xcc\x02";
+        let mut mux = Mux::new(Probe::default(), v, vec![], Some(header))?;
+        assert_eq!(&mux.header.as_ref().unwrap().mp4().2[4..], fixed);
+        for i in 0..Probe::FRAMES {
+            let mut p = idr(v, i);
+            p.data = [header.as_slice(), b"\x32\x01\x00"].concat();
+            mux.video(p)?;
+        }
+        let movie = mux.finish()?.into_bytes();
+        assert_eq!(
+            movie.windows(fixed.len()).filter(|x| *x == fixed).count() as u64,
+            Probe::FRAMES + 1
+        );
+        assert!(!movie.windows(header.len()).any(|x| x == header));
+        Ok(())
+    }
+
     #[test]
     fn offline_keyframe_cannot_cross_the_next_decode_boundary() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -399,15 +523,8 @@ mod tests {
         };
         let mut mux = Mux::new(Movie::create(&path)?, v, vec![], None)?;
         mux.enable_composition();
-        // Only the packet type and clock are consumed by the muxer.
-        let idr = |index| Packet {
-            time: ticks(index, v.fps),
-            duration: ticks(index + 1, v.fps) - ticks(index, v.fps),
-            clean: true,
-            data: b"\0\0\x01\x67\x4d\0\x1f\0\0\x01\x68\x34\0\0\x01\x65\x42".to_vec(),
-        };
-        mux.video(idr(0))?;
-        assert!(mux.video(idr(2)).is_err());
+        mux.video(idr(v, 0))?;
+        assert!(mux.video(idr(v, 2)).is_err());
         drop(mux);
         assert_eq!(dir.path().read_dir()?.count(), 0);
         Ok(())

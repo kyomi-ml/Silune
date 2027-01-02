@@ -23,7 +23,7 @@ The native Rust worker uses Windows Graphics Capture, D3D11, WASAPI and the Medi
 
 ## 1.0.5 desktop payload
 
-The Windows x64 desktop-only EXE passed the embedded-resource and distribution checks for Silune 1.0.5 (Windows Installer 8.2.5). The replay ring uses in-process memory. The existing Windows bindings now also query available memory through GlobalMemoryStatusEx. Cargo dependency versions and the optional camera component are unchanged. The installer inventory includes the [updated recording guide](../STUDIO-1.0.5.md) and excludes firmware and the programmer. The release workflow checks the final MSI, twelve incoming upgrades and the published download.
+The Windows x64 desktop-only EXE passed the embedded-resource and distribution checks for Silune 1.0.5 (Windows Installer 8.2.5). The replay ring and the 12-frame encoder checks use in-process memory. The checks still mux and decode MP4, using the existing Windows memory stream API. The existing Windows bindings now also query available memory through GlobalMemoryStatusEx. Cargo dependency versions and the optional camera component are unchanged. The installer inventory includes the [updated recording guide](../STUDIO-1.0.5.md) and excludes firmware and the programmer. The release workflow checks the final MSI, twelve incoming upgrades and the published download.
 
 ## 1.0.4 desktop payload
 
