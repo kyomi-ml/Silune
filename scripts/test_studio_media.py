@@ -138,6 +138,14 @@ def test_ram_replay(executable):
             decoded = decode(clip["path"], ["-map", "0:v:0", "-vf", "scale=1:1",
                                             "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo"])
             assert len(decoded) == clip["frames"] and min(decoded) > 40
+            # A software-only runner must produce the same green as the D3D
+            # compositor. Check both channels of the NV12 chroma plane.
+            rgb = decode(clip["path"], ["-map", "0:v:0", "-vf", "scale=2:2",
+                                       "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo"])
+            assert len(rgb) == clip["frames"] * 12
+            for channel, expected in enumerate((0x9A, 0xCF, 0x94)):
+                values = rgb[channel::3]
+                assert expected - 16 <= min(values) <= max(values) <= expected + 16
         print("PASS RAM-only replay, legacy profile, delayed folder creation and two decoded overlapping clips")
 
 

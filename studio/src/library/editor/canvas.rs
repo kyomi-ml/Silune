@@ -150,13 +150,12 @@ pub fn nv12(src: &[u8], dst: &mut [u8], w: usize, h: usize) -> Result<()> {
             for k in [x, x + 1, w + x, w + x + 1] {
                 let p = &rows[k * 4..];
                 let (blue, green, red) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-                line[k] = (16 + ((47 * red + 157 * green + 16 * blue + 128) >> 8)) as u8;
+                line[k] = crate::video::luma_709(red, green, blue);
                 b += blue;
                 g += green;
                 r += red;
             }
-            uv[x] = (128 + ((-26 * r - 87 * g + 113 * b + 512) >> 10)).clamp(16, 240) as u8;
-            uv[x + 1] = (128 + ((112 * r - 102 * g - 10 * b + 512) >> 10)).clamp(16, 240) as u8;
+            uv[x..x + 2].copy_from_slice(&crate::video::chroma_709(r, g, b));
         }
     }
     Ok(())

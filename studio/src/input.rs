@@ -299,6 +299,7 @@ impl Frames {
 enum Feed {
     Plain(Box<Frames>),
     Scene(Box<crate::scenes::Player>),
+    Solid { nv12: Vec<u8>, received: u64 },
 }
 pub struct VideoInput {
     layers: Option<crate::overlay::Layers>,
@@ -351,6 +352,47 @@ impl VideoInput {
 
     pub(crate) fn configured(p: &Pipeline, settings: &crate::recorder::Settings) -> Result<Self> {
         Self::for_output(p.hardware(), p.config(), settings)
+            .or_else(|error| Self::solid_background(p.config(), settings).ok_or(error))
+    }
+
+    // A flat, opaque colour needs no compositor on systems without D3D11
+    // video support. Never substitute pixels for a failed capture source.
+    fn solid_background(
+        cfg: crate::video::Video,
+        settings: &crate::recorder::Settings,
+    ) -> Option<Self> {
+        use crate::scenes::{Fit, Media, Pose};
+        let show = settings.scene.as_ref()?;
+        if cfg.encoder != crate::video::Acceleration::Software
+            || settings.target.is_some()
+            || settings.display_key.is_some()
+            || settings.crop.is_some()
+            || settings.crop_size.is_some()
+            || settings.overlay.enabled()
+            || !show.bindings.is_empty()
+            || show.sources.len() != 1
+        {
+            return None;
+        }
+        let Media::Color { rgb } = show.sources[0].media else {
+            return None;
+        };
+        let draws = show.draws().ok()?;
+        let full = Pose {
+            fit: Fit::Stretch,
+            ..Default::default()
+        };
+        if draws.len() != 1 || draws[0].chain != [full] {
+            return None;
+        }
+        let cfg = cfg.validate().ok()?;
+        let [b, g, r, _] = rgb.to_le_bytes().map(i32::from);
+        let mut nv12 = vec![crate::video::luma_709(r, g, b); cfg.nv12_size()];
+        let uv = crate::video::chroma_709(4 * r, 4 * g, 4 * b);
+        for pair in nv12[cfg.width as usize * cfg.height as usize..].chunks_exact_mut(2) {
+            pair.copy_from_slice(&uv);
+        }
+        Some(Self::new(Feed::Solid { nv12, received: 0 }, None, None))
     }
     fn for_output(
         hw: Option<&Hardware>,
@@ -399,6 +441,10 @@ impl VideoInput {
     }
     pub(crate) fn share(&mut self, enabled: bool) -> Result<()> {
         if enabled {
+            ensure!(
+                !matches!(self.frames, Feed::Solid { .. }),
+                "Camera output requires a graphics device"
+            );
             ensure!(self.output.is_none(), "Camera session already running");
             self.output = Some(crate::virtual_camera::Output::start()?);
         } else {
@@ -465,7 +511,11 @@ impl VideoInput {
                 crop,
             ),
         };
-        Ok(Self {
+        Ok(Self::new(frames, graphics, crop))
+    }
+
+    fn new(frames: Feed, graphics: Option<Hardware>, crop: Option<Crop>) -> Self {
+        Self {
             layers: None,
             layers_failed: false,
             frames,
@@ -474,13 +524,14 @@ impl VideoInput {
             graphics,
             crop,
             crop_size: None,
-        })
+        }
     }
 
     pub fn received(&self) -> u64 {
         match &self.frames {
             Feed::Plain(f) => f.received(),
             Feed::Scene(s) => s.received(),
+            Feed::Solid { received, .. } => *received,
         }
     }
 
@@ -491,7 +542,7 @@ impl VideoInput {
                 f.tiles.iter().any(|t| t.capture.border_declined),
                 f.duplicate.as_ref().map_or(0, |d| d.recovered),
             ),
-            Feed::Scene(_) => (false, false, 0),
+            Feed::Scene(_) | Feed::Solid { .. } => (false, false, 0),
         }
     }
 
@@ -508,13 +559,13 @@ impl VideoInput {
             .context("Graphics device missing")?;
         match &mut self.frames {
             Feed::Scene(v) => v.queue(&hw.device, show, target, crop, fx),
-            Feed::Plain(_) => anyhow::bail!("No live scene to switch"),
+            Feed::Plain(_) | Feed::Solid { .. } => anyhow::bail!("No live scene to switch"),
         }
     }
     pub(crate) fn take_result(&mut self) -> Option<Result<()>> {
         match &mut self.frames {
             Feed::Scene(v) => v.take_result(),
-            Feed::Plain(_) => None,
+            Feed::Plain(_) | Feed::Solid { .. } => None,
         }
     }
 
@@ -536,6 +587,11 @@ impl VideoInput {
         self.frame_at(p, 0)
     }
     pub(crate) fn frame_at(&mut self, p: &Pipeline, ms: u64) -> Result<IMFSample> {
+        if let Feed::Solid { nv12, received } = &mut self.frames {
+            let sample = p.upload(nv12)?;
+            *received += 1;
+            return Ok(sample);
+        }
         self.render(p.hardware(), p.config(), ms, true)?
             .context("No recording surface")
     }
@@ -556,6 +612,7 @@ impl VideoInput {
         let (source, texture) = match &mut self.frames {
             Feed::Plain(f) => f.next(&hw.device)?,
             Feed::Scene(s) => ((cfg.width, cfg.height), s.compose(&hw.device, ms)?),
+            Feed::Solid { .. } => bail!("A solid software frame has no GPU texture"),
         };
         // Validate the region before a single pixel reaches an overlay, a
         // camera-only session, or the encoder, even on the first resumed frame.
@@ -595,6 +652,46 @@ impl VideoInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn software_background_requires_one_opaque_flat_layer_and_no_capture() {
+        let mut settings: crate::recorder::Settings = serde_json::from_value(serde_json::json!({
+            "video": {"width": 640, "height": 360, "kbps": 3000, "fps": 30, "encoder": "software"},
+            "scene": {"root": 1, "bindings": [], "sources": [
+                {"id": 2, "name": "Red", "media": {"kind": "color", "rgb": 0xff0000}}],
+                "scenes": [{"id": 1, "name": "Background", "layers": [
+                    {"id": 3, "item": {"kind": "source", "id": 2},
+                     "pose": {"fit": "stretch"}, "group": null, "hidden": false, "locked": false}]}]}
+        })).unwrap();
+        let fallback = |s: &crate::recorder::Settings| VideoInput::solid_background(s.video, s);
+        let bg = fallback(&settings).unwrap();
+        assert!(bg.graphics.is_none());
+        let Feed::Solid { nv12, received: 0 } = bg.frames else {
+            panic!("Expected CPU background")
+        };
+        assert_eq!(nv12.len(), 640 * 360 * 3 / 2);
+        let (y, uv) = nv12.split_at(640 * 360);
+        assert!(y.iter().all(|v| *v == 63));
+        assert!(uv.chunks_exact(2).all(|p| p == [102, 240]));
+
+        settings.target = Some(Target::Auto { handle: 1 });
+        assert!(fallback(&settings).is_none());
+        settings.target = None;
+        settings.video.encoder = crate::video::Acceleration::Hardware;
+        assert!(fallback(&settings).is_none());
+        settings.video.encoder = crate::video::Acceleration::Software;
+        settings.scene.as_mut().unwrap().scenes[0].layers[0]
+            .pose
+            .opacity = 50;
+        assert!(fallback(&settings).is_none());
+        settings.scene.as_mut().unwrap().scenes[0].layers[0]
+            .pose
+            .opacity = 100;
+        settings.scene.as_mut().unwrap().sources[0].media = crate::scenes::Media::Capture;
+        assert!(fallback(&settings).is_none());
+        settings.scene = None;
+        assert!(fallback(&settings).is_none());
+    }
+
     #[test]
     fn crop_checks_resolution_even_before_camera_only_output() {
         assert!(check_region(Some((1920, 1080)), (1920, 1080)).is_ok());

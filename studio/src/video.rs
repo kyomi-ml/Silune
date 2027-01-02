@@ -12,6 +12,19 @@ pub fn ticks(index: u64, rate: u32) -> i64 {
     ((u128::from(index) * SECOND as u128) / u128::from(rate)) as i64
 }
 
+// Studio-range BT.709 for CPU-generated NV12 samples. Chroma uses the sum
+// of the four RGB pixels in a 2x2 block to avoid intermediate rounding.
+pub(crate) fn luma_709(r: i32, g: i32, b: i32) -> u8 {
+    (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)) as u8
+}
+
+pub(crate) fn chroma_709(r: i32, g: i32, b: i32) -> [u8; 2] {
+    [
+        (128 + ((-26 * r - 87 * g + 113 * b + 512) >> 10)).clamp(16, 240) as u8,
+        (128 + ((112 * r - 102 * g - 10 * b + 512) >> 10)).clamp(16, 240) as u8,
+    ]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Acceleration {
